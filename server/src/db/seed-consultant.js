@@ -1,6 +1,8 @@
 import { pathToFileURL } from 'node:url';
 import { createPool } from './pool.js';
-import argon2 from 'argon2';
+// See server/src/services/auth.js for why @node-rs/argon2 replaces `argon2`
+// here; both read/write the same PHC-format encoded hash string.
+import { verify } from '@node-rs/argon2';
 
 export async function seedConsultant(pool, { name, email, passwordHash }) {
   if (
@@ -39,7 +41,7 @@ export async function seedConsultant(pool, { name, email, passwordHash }) {
     );
   }
   try {
-    await argon2.verify(passwordHash, 'seed-format-validation-probe');
+    await verify(passwordHash, 'seed-format-validation-probe');
   } catch {
     throw new Error('Provide a valid encoded Argon2id password hash.');
   }

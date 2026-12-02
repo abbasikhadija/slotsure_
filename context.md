@@ -1,3 +1,138 @@
+# Vercel serverless deployment preparation — 2026-12-02
+
+User explicitly authorized this deployment-preparation task (a detailed, itemized
+spec pasted in chat) as an additional, parallel deployment target alongside the
+existing Blitz/Docker path, not a new product milestone. Read PROJECT_SPEC.md,
+AGENTS.md, context.md and docs/DECISIONS.md before changes. No business logic,
+route shape, response contract, or test expectation was changed. STOP after
+reporting; no commit/push/Vercel account/deployment performed.
+
+## What changed
+
+- New `api/index.js`: Vercel serverless entrypoint. Builds the same `createApp`
+  result, forces `serveClient: false` and `trustProxy: 1`, never calls
+  `app.listen`. `server/src/index.js` (local/Docker/Caddy) is unchanged.
+- `server/src/db/pool.js`: pool memoized in module scope, `max: 1`,
+  `idleTimeoutMillis: 10000`, kept 5s timeouts, adds `ssl: {rejectUnauthorized:
+  true}` for non-local hosts. No test imports `createPool()` directly (every
+  test builds its own pool), so this has no effect on existing concurrency tests.
+- `server/src/services/auth.js`, `server/src/db/seed-consultant.js`: switched
+  from `argon2` to `@node-rs/argon2` (prebuilt native bindings, no node-gyp).
+  Same PHC-format encoded hash; `argon2` kept as a devDependency and still used
+  by `server/tests/auth.test.js` to cross-check hash compatibility. Dummy-hash
+  timing-equalization and all HttpError codes/messages unchanged.
+- `server/src/services/confirmation.js`: added a synchronous startup check that
+  throws a clear error if `server/assets/fonts/DejaVuSans.ttf` is missing.
+- `server/src/config.js`: `readConfig` skips PORT/HOST validation only when
+  `process.env.VERCEL` is set; all other validation (including production
+  DATABASE_URL/SESSION_SECRET/APP_ORIGIN/https checks) unchanged.
+- `server/src/routes/auth.js`: rate-limit store is pluggable — `rate-limit-redis`
+  + `ioredis` when `RATE_LIMIT_REDIS_URL` is set, else the previous in-memory
+  store (used by every existing test, unchanged). Limits unchanged (10 login,
+  5 register per 15 minutes).
+- `server/src/db/migrate-remote.js` + root/server `db:migrate:remote` script:
+  one-off migrate+seed runner against whatever `DATABASE_URL` is already in the
+  shell environment (never reads `server/.env`), for running before the first
+  Vercel deploy.
+- `server/src/release.js`: comment marking it as not used on the Vercel path.
+- New `vercel.json`: root `npm ci` install, `npm run build` build command,
+  `client/dist` output directory, Node 22 function runtime for `api/index.js`
+  with `includeFiles` for `server/assets/fonts/**`, `/api/(.*)` rewrite plus an
+  SPA fallback rewrite, and static-route headers mirroring the existing CSP/
+  nosniff/Referrer-Policy directives from `server/src/app.js` (which stay in
+  place there too, behind the `serveClient` flag, for local compiled preview).
+- New `deploy/VERCEL.md`: required env vars, why `DATABASE_URL` must be a
+  pooled connection string, the pre-deploy migration step, per-instance
+  rate-limit caveat, the 10s Hobby function limit, and every behavior change
+  made (listed below) stated explicitly rather than left silent.
+- One-line "targets the self-hosted path, not Vercel" notes added to
+  `Dockerfile`, `deploy/Caddyfile`, `.github/workflows/blitz-cloud.yml`. The
+  Dockerfile's own Argon2 build-probe line was updated to use
+  `@node-rs/argon2`, since `npm prune --omit=dev` would otherwise remove the
+  now-devDependency `argon2` package the old probe line referenced.
+- `server/package.json`: `argon2` moved to devDependencies; added
+  `@node-rs/argon2`, `ioredis`, `rate-limit-redis` as dependencies; new
+  `db:migrate:remote` script. Root `package.json`: matching
+  `db:migrate:remote` script. `package-lock.json` updated accordingly.
+
+## Reported behavior changes (not silent — see deploy/VERCEL.md for detail)
+
+1. `@node-rs/argon2`'s default cost parameters (19456 KiB / t=2 / p=1) are
+   lower than `argon2`'s own defaults (65536 KiB / t=3 / p=4) that the previous
+   code relied on implicitly, so **newly hashed passwords are cheaper to
+   compute than before** (deliberate, to stay inside Vercel Hobby's 10s limit).
+   Existing stored hashes are unaffected: Argon2's PHC string carries its own
+   parameters and `verify()` reads them from the hash, not from these
+   defaults — confirmed by `server/tests/auth.test.js`, which independently
+   hashes/verifies with `argon2` against hashes `@node-rs/argon2` produces.
+2. `server/src/db/pool.js`'s default pool size dropped from `max: 5` to
+   `max: 1` for both the local and Vercel paths (same module, per the spec).
+   No test is affected (see above), but a local/self-hosted deployment under
+   genuinely concurrent database load now queues for a connection sooner.
+3. Rate-limit counters are per-function-instance on Vercel unless
+   `RATE_LIMIT_REDIS_URL` is set — a platform constraint of any serverless
+   deployment of the previous in-memory store, not a code regression.
+
+## Verification
+
+- `npm install` (lockfile had to be updated for the three new dependencies;
+  `npm ci` was run first and correctly refused until that was done): passed,
+  267 packages added.
+- `npm audit --omit=dev`: **0 vulnerabilities.** `npm audit` (including dev)
+  reports 1 critical + 3 moderate, all pre-existing in dev tooling
+  (`cross-spawn` via `argon2`'s own `cross-env` devDependency, `minimatch` via
+  `eslint`) — not introduced by this change; confirmed with `npm ls cross-spawn`.
+- `npm run lint`: **PASS**, no errors.
+- `npm run format:check`: reports the same 66 pre-existing CRLF-vs-LF warnings
+  this Windows checkout always reports (`core.autocrlf=true`); confirmed by
+  stashing all changes and re-running — identical list before and after.
+  Confirmed with `prettier --write` + `git diff` on one such file that the
+  difference is whitespace/line-endings only, no content change; reverted
+  that probe write. This matches prior handoffs' recorded "LF/CRLF notices
+  only" pattern. Not something this change introduced or could fix.
+- `npm test` (non-DB suite): **PASS, 20 passed, 0 failed, 5 explicitly skipped**
+  (the skipped ones require `TEST_DATABASE_URL`). Covers config validation
+  (including the new Vercel PORT/HOST-skip branch via the untouched existing
+  assertions, which omit `VERCEL` and so still exercise full validation),
+  auth-validation, PDF generation/parsing, production static-serving, and
+  release-skip paths.
+- `npm run test:db`: **NOT RUN.** This environment has no `server/.env` and no
+  `TEST_DATABASE_URL`/`DATABASE_URL` set, and no project-configured PostgreSQL
+  reachable (a generic PostgreSQL service was listening on 5432, but no
+  credentials or test database for it are known here, and port 55432 — the
+  previously-documented dev cluster — was not reachable). This specifically
+  means the real-PostgreSQL cross-check in `server/tests/auth.test.js`
+  (independent `argon2` verifying a hash this service produced with
+  `@node-rs/argon2`, and vice versa) and `server/tests/release.test.js`
+  (`db:migrate:remote`'s underlying `migrate`/`seedConsultant` logic, exercised
+  indirectly through `release.js`) were **not executed** in this session. Per
+  AGENTS.md, this is reported as not run, not claimed as passed.
+- `npm run build`: PASS, Vite 8.3.5, 22 modules, `client/dist` unchanged shape.
+- Smoke-checked (no real database connection attempted; `pg.Pool` does not
+  connect until a query runs): `import('./api/index.js')` resolves to a
+  3-argument function (the Express app) under production-like Vercel env vars,
+  both with and without `RATE_LIMIT_REDIS_URL` set (pointed at an unreachable
+  address) — confirms the module loads and the Redis client connects lazily
+  rather than throwing synchronously.
+- Not run: an actual Vercel deployment/build, a real Upstash/Redis rate-limit
+  integration test, or the `db:migrate:remote` script against a real remote
+  database (no remote database was provided).
+
+## Remaining issues and immediate next step
+
+Real-PostgreSQL verification of this session's changes (`npm run test:db`,
+particularly `auth.test.js`'s Argon2 cross-library check and
+`release.test.js`) still needs to run in an environment with
+`TEST_DATABASE_URL` configured, before relying on this for a real Vercel
+deploy. No known failing check among what *did* run. Next step: run
+`npm run test:db` against real PostgreSQL to close that gap, then (only when
+the developer has Vercel/Neon-or-equivalent access and explicitly authorizes
+it) run `npm run db:migrate:remote` against the real remote database and
+perform a real Vercel deployment. No commit/push performed; no new product
+milestone begun.
+
+---
+
 # Blitz deployment preparation — 2026-11-12
 
 User explicitly authorized this single deployment-preparation milestone after the

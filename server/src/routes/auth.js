@@ -1,8 +1,28 @@
 import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
+import Redis from 'ioredis';
+import { RedisStore } from 'rate-limit-redis';
 import { promisify } from 'node:util';
 import { createAuthService } from '../services/auth.js';
 import { requireUser } from '../middleware/auth.js';
+
+// express-rate-limit's default store keeps counters in this process's memory.
+// That is per-instance: on Vercel, concurrent/serial invocations can land on
+// different (or recycled) function instances, each with its own counter, so the
+// configured limits are not actually enforced across the deployment. Set
+// RATE_LIMIT_REDIS_URL to share counters through Redis (Upstash's Redis-protocol
+// endpoint, or any other Redis-compatible service) instead; local/self-hosted
+// deployments without it keep the previous in-memory behavior unchanged.
+// The client is memoized in module scope so a warm serverless invocation reuses
+// one connection rather than opening a new one per request.
+let sharedRedisClient;
+function redisStore(prefix) {
+  sharedRedisClient ??= new Redis(process.env.RATE_LIMIT_REDIS_URL);
+  return new RedisStore({
+    prefix,
+    sendCommand: (command, ...args) => sharedRedisClient.call(command, ...args),
+  });
+}
 
 export function authRouter({ pool, generateToken, cookieName, cookieOptions }) {
   const router = Router();
@@ -18,12 +38,18 @@ export function authRouter({ pool, generateToken, cookieName, cookieOptions }) {
       },
     },
   };
+  const useRedis = Boolean(process.env.RATE_LIMIT_REDIS_URL);
   const loginLimit = rateLimit({
     ...limitOptions,
     limit: 10,
     skipSuccessfulRequests: true,
+    ...(useRedis && { store: redisStore('slotsure-rl:login:') }),
   });
-  const registerLimit = rateLimit({ ...limitOptions, limit: 5 });
+  const registerLimit = rateLimit({
+    ...limitOptions,
+    limit: 5,
+    ...(useRedis && { store: redisStore('slotsure-rl:register:') }),
+  });
   router.get('/csrf', async (req, res) => {
     const csrfToken = generateToken(req);
     await promisify(req.session.save).call(req.session);

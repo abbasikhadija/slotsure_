@@ -1,13 +1,25 @@
 import PDFDocument from 'pdfkit';
 import { DateTime } from 'luxon';
 import { fileURLToPath } from 'node:url';
+import { existsSync } from 'node:fs';
 import { bookingId } from './booking-management.js';
 import { SLOT_MINUTES } from './slots.js';
 import { HttpError } from '../http-error.js';
 
+// Resolved as a plain filesystem path (not a URL/import) so bundlers that trace
+// filesystem reads, such as Vercel's @vercel/nft, can see this file is needed
+// and include it; see vercel.json's functions.includeFiles for the matching
+// server/assets/fonts/** entry. Checked once at module load, not per request,
+// so a missing font fails fast at startup/cold start with a clear error instead
+// of a confusing pdfkit failure the first time a confirmation is requested.
 const font = fileURLToPath(
   new URL('../../assets/fonts/DejaVuSans.ttf', import.meta.url),
 );
+if (!existsSync(font)) {
+  throw new Error(
+    `PDF font missing at ${font}. Confirm server/assets/fonts/DejaVuSans.ttf is present and, on Vercel, that vercel.json includes it via functions.includeFiles.`,
+  );
+}
 // Names/email are plain text, never PDF markup or control characters.
 const plainText = (value) => String(value).replace(/[\p{Cc}\p{Cf}]/gu, ' ');
 

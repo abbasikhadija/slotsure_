@@ -21,6 +21,7 @@
     "format:check": "prettier --check .",
     "db:migrate": "npm run db:migrate --workspace server",
     "db:seed": "npm run db:seed --workspace server",
+    "db:migrate:remote": "npm run db:migrate:remote --workspace server",
     "db:test:setup": "npm run db:test:setup --workspace server",
     "test:db": "npm run test:db --workspace server"
   },

@@ -1,5 +1,112 @@
 # Engineering decisions
 
+## 2026-12-02 — Vercel serverless deployment preparation
+
+**Decision:** Add a second deployment path — `api/index.js` exports the same
+`createApp` result as a Vercel serverless function handler, with
+`client/dist` served as static files by Vercel itself. Force
+`serveClient: false` and `trustProxy: 1` only inside that entrypoint;
+`server/src/index.js` (local/standalone, still used by Docker/Caddy) is
+unchanged and keeps calling `app.listen`.
+**Problem:** Add Vercel as a deployable target without touching business
+logic, route shape, response contracts, or existing test expectations, and
+without removing the already-verified self-hosted path.
+**Alternatives:** Replace the self-hosted path entirely; run a persistent
+Express server on Vercel (not supported); serve the client from the API
+process as before (loses Vercel's static CDN).
+**Reasoning:** `createApp({pool, config})` already separates app construction
+from transport; a serverless entrypoint only needed to supply a different
+config and never call `listen`. The Dockerfile/Caddyfile/GitHub workflow are
+untouched beyond a one-line "not the Vercel path" note each.
+**Trade-off:** Two deployment paths now need to be kept consistent by hand;
+`server/src/config.js`'s `process.env.VERCEL` branch is the only
+local-vs-Vercel conditional in application code. See `deploy/VERCEL.md`.
+
+**Decision:** Replace the `argon2` dependency with `@node-rs/argon2`
+(napi-rs prebuilt native bindings) in `server/src/services/auth.js` and
+`server/src/db/seed-consultant.js`; keep `argon2` as a devDependency used only
+by `server/tests/*.test.js`.
+**Problem:** `argon2`'s native module needs node-gyp to build/rebuild, which
+is unreliable in a serverless build pipeline; the previous Docker build already
+isolated this with a dedicated build probe.
+**Alternatives:** Keep `argon2` everywhere and accept the build risk; vendor a
+prebuilt binary manually; switch to a WASM Argon2 implementation.
+**Reasoning:** Both libraries read/write the standard Argon2 PHC string
+(`$argon2id$v=19$m=...,t=...,p=...$salt$hash`); `verify()` parses cost
+parameters from that string, not from the caller's options, so existing
+hashes keep verifying unchanged regardless of which library produced them.
+`server/tests/auth.test.js` already asserted this with the independent
+`argon2` package against hashes the app produces — unchanged, it now proves
+cross-library compatibility rather than same-library compatibility. The
+Dockerfile's own build-probe line was updated to use `@node-rs/argon2`,
+since it is now the real runtime dependency for the self-hosted image too.
+**Trade-off:** `@node-rs/argon2`'s default cost parameters (19456 KiB, time
+cost 2, parallelism 1) are lower than `argon2`'s own defaults (65536 KiB, 3,
+4) that the previous code relied on implicitly; newly hashed passwords are
+cheaper to compute than before. This is intentional — it keeps hashing
+comfortably inside Vercel Hobby's 10-second function limit — and is recorded
+as a reported behavior change in `deploy/VERCEL.md`, not a silent one. Both
+remain Argon2id and above common minimum recommendations.
+
+**Decision:** Memoize the pg `Pool` in `server/src/db/pool.js` module scope,
+set `max: 1`, `idleTimeoutMillis: 10000`, and add `ssl: { rejectUnauthorized:
+true }` whenever the connection string's host isn't local. Never call
+`pool.end()` from the serverless path.
+**Problem:** A serverless function should not open a fresh connection pool on
+every invocation, and a single warm instance only ever handles one request at
+a time.
+**Alternatives:** Keep `max: 5` everywhere; open/close a pool per invocation;
+a separate pool module for only the serverless path.
+**Reasoning:** No test imports `createPool()` directly — every test file
+builds its own `pg.Pool` with its own `max` and injects it into `createApp`,
+so this change has no effect on the concurrency/race tests, which still use
+their own larger pools. `server/src/index.js` (local/Docker) calls
+`createPool()` once at startup, so the lower `max` only changes local
+concurrency if more than one request needs a database connection at the exact
+same instant; this is acceptable for a one-consultant MVP and documented in
+`deploy/VERCEL.md` as requiring a *pooled* `DATABASE_URL` (Neon pooler,
+Supabase pgBouncer, Vercel Postgres) for the Vercel path specifically.
+**Trade-off:** Local/self-hosted deployments now also share a smaller
+connection ceiling; if this becomes a real local bottleneck later, `max` could
+be read from configuration instead of hard-coded.
+
+**Decision:** Make the `express-rate-limit` store pluggable in
+`server/src/routes/auth.js`: use `rate-limit-redis` with an `ioredis` client
+when `RATE_LIMIT_REDIS_URL` is set, otherwise keep the existing in-memory
+store. Leave the configured limits (10 login, 5 register, per 15 minutes)
+unchanged either way.
+**Problem:** The in-memory store's counters are per-process; Vercel can route
+requests to several (or recycled) function instances, so a per-instance
+counter does not actually enforce the limit across a deployment.
+**Alternatives:** Always require Redis; implement a custom Postgres-backed
+store; accept the weaker guarantee silently.
+**Reasoning:** This is an environment constraint, not an application bug —
+documented plainly in `deploy/VERCEL.md` rather than hidden. Making the store
+optional keeps local/self-hosted behavior byte-for-byte identical (no test
+sets `RATE_LIMIT_REDIS_URL`, so the in-memory branch is exactly the previous
+code) while giving the Vercel path a real fix when operators add Redis.
+**Trade-off:** Operators who skip `RATE_LIMIT_REDIS_URL` on Vercel keep the
+same weaker guarantee any serverless deployment of the previous code would
+have had; `ioredis`/`rate-limit-redis` are now real dependencies installed
+even when unused, a small cost against defining the integration ourselves.
+
+**Decision:** Resolve `server/assets/fonts/DejaVuSans.ttf` as a plain
+filesystem path with a synchronous existence check at module load, and add
+`functions["api/index.js"].includeFiles` for `server/assets/fonts/**` in
+`vercel.json`.
+**Problem:** Vercel's bundler traces which files a function actually needs;
+an asset reached only through a dynamic/opaque path can be silently dropped,
+and a missing font would otherwise only surface as a confusing pdfkit error on
+the first PDF request.
+**Alternatives:** Base64-embed the font in source; rely on tracing alone
+without `includeFiles`; check for the font lazily inside the PDF route.
+**Reasoning:** `fileURLToPath` plus a literal relative `new URL(...)` is
+exactly the pattern Vercel's own file-usage guidance traces; `includeFiles` is
+kept as a second, explicit guarantee. Checking once at import time fails fast
+at cold start instead of mid-request.
+**Trade-off:** None beyond the one extra `includeFiles` line; behavior and
+the rendered PDF are unchanged from the existing Milestone 6 implementation.
+
 ## 2026-11-12 — Blitz container deployment preparation
 
 **Decision:** Package existing workspaces in a multi-stage Node 24 Debian slim image

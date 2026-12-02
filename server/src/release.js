@@ -1,4 +1,7 @@
 // Explicit administrative start-command alternative for hosts without one-off jobs.
+// Not used on Vercel: it calls app.listen via index.js, which has no role in the
+// serverless deployment. Run `npm run db:migrate:remote` once before the first
+// Vercel deploy instead (see deploy/VERCEL.md).
 import { createPool } from './db/pool.js';
 import { migrate } from './db/migrate.js';
 import { seedConsultant } from './db/seed-consultant.js';

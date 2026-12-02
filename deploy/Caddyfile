@@ -1,3 +1,4 @@
+# Targets the self-hosted reverse-proxy path, not Vercel (see deploy/VERCEL.md).
 # Replace with a domain you control. This is a template, not a deployed address.
 slotsure.example.com {
     reverse_proxy 127.0.0.1:3000

@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-# Build with --platform linux/amd64. Keep native argon2 on the same glibc base.
+# Build with --platform linux/amd64. Targets the self-hosted container path, not Vercel (see deploy/VERCEL.md).
+# Keep native @node-rs/argon2 bindings on the same glibc base.
 FROM node:24-bookworm-slim AS dependencies
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -13,7 +14,7 @@ RUN npm run build
 
 FROM dependencies AS production-dependencies
 RUN npm prune --omit=dev && npm cache clean --force
-RUN node --input-type=module -e "import argon2 from 'argon2'; const hash = await argon2.hash('container-build-probe', {type: argon2.argon2id}); if (!await argon2.verify(hash, 'container-build-probe')) process.exit(1)"
+RUN node --input-type=module -e "import { hash, verify, Algorithm } from '@node-rs/argon2'; const h = await hash('container-build-probe', {algorithm: Algorithm.Argon2id}); if (!await verify(h, 'container-build-probe')) process.exit(1)"
 
 FROM node:24-bookworm-slim AS runtime
 WORKDIR /app

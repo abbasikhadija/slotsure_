@@ -1,4 +1,5 @@
 # blitz.cloud build workflow, version 1.
+# Targets the self-hosted blitz.cloud container path, not Vercel (see deploy/VERCEL.md).
 #
 # blitz.cloud added this file because you chose to build this app on your own
 # GitHub Actions. When the app needs a new version, blitz.cloud starts this

@@ -1,11 +1,19 @@
 export function readConfig(env = process.env) {
+  // Vercel's own runtime owns the listening socket (see api/index.js, which never
+  // calls app.listen), so PORT/HOST are not meaningful there and are skipped.
+  // Local/standalone startup (server/src/index.js) still validates them.
+  const onVercel = Boolean(env.VERCEL);
   const port = Number(env.PORT ?? 3000);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!onVercel && (!Number.isInteger(port) || port < 1 || port > 65535)) {
     throw new Error('PORT must be an integer between 1 and 65535');
   }
   const timeZone = env.CONSULTANT_TIME_ZONE ?? 'Asia/Karachi';
   new Intl.DateTimeFormat('en', { timeZone });
-  if (env.HOST !== undefined && (!env.HOST.trim() || /[\s/]/.test(env.HOST))) {
+  if (
+    !onVercel &&
+    env.HOST !== undefined &&
+    (!env.HOST.trim() || /[\s/]/.test(env.HOST))
+  ) {
     throw new Error('HOST must be a nonempty listener hostname or IP address');
   }
   if (env.NODE_ENV === 'production') {
